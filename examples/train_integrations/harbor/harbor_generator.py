@@ -33,6 +33,16 @@ logging.getLogger("LiteLLM").setLevel(logging.WARNING)
 # after N attemptes, we skip this prompt altogether.
 MAX_NUM_RETRIES_PER_TRIAL = 2
 
+# Reward shaping applied in build_step_wise_generator_output: a fixed penalty
+# on every non-terminal turn (encourages fewer turns), and a fixed bonus if
+# the final, verified solution passed (vs. 0 if it didn't). Requires
+# generator.merge_stepwise_output=true so GRPO's group-relative advantage
+# normalization sees the whole trajectory's summed return (sum of all step
+# penalties + the terminal bonus/zero), not each turn's shaped reward in
+# isolation.
+_STEP_PENALTY = -1.0
+_TERMINAL_BONUS = 5.0
+
 
 @dataclass
 class HarborTrajectoryOutput:
@@ -144,9 +154,18 @@ def build_step_wise_generator_output(
             lp = logprobs_per_turn[t]
             assert len(lp) == len(comp_ids), "logprobs and completion token ids must have the same length."
 
-            # Record actual reward in last turn, and zeros for all other turns.
+            # Reward shaping: a fixed per-step penalty on every non-terminal turn
+            # (encourages fewer turns), plus a terminal bonus/zero based on the
+            # trial's raw verifier reward (currently binary 0/1 -- see
+            # harbor/adapters/codeforces/template/run-tests.sh) rather than the
+            # verifier's raw scale. This only affects the training-facing
+            # "rewards" list; rewards_for_metrics below still logs the
+            # unshaped, raw verifier reward for interpretability.
             is_last = t == n_turns - 1
-            reward = traj.reward if is_last else 0.0
+            if is_last:
+                reward = _TERMINAL_BONUS if traj.reward > 0 else 0.0
+            else:
+                reward = _STEP_PENALTY
 
             # Loss mask.
             step_loss_mask = [1] * len(comp_ids)
@@ -265,6 +284,21 @@ class HarborGenerator(GeneratorInterface):
             "model_name"
         ] = f"hosted_vllm/{ie_cfg.served_model_name}"
         self._harbor_trial_config_template["agent"].setdefault("kwargs", {})["api_base"] = f"{self.base_url}/v1"
+        # terminus-2 reads agent.kwargs.api_base directly, but other installed
+        # agents (e.g. mini-swe-agent's LitellmModel) rely on litellm's own
+        # env-var fallback in its completion() call instead. That fallback is
+        # PER-PROVIDER: since our model_name is "hosted_vllm/{name}", litellm
+        # resolves the base url via get_secret_str("HOSTED_VLLM_API_BASE")
+        # (litellm/llms/hosted_vllm/chat/transformation.py) -- the generic
+        # OPENAI_BASE_URL/OPENAI_API_BASE only apply to litellm's "openai"
+        # provider and are ignored here. Without HOSTED_VLLM_API_BASE set,
+        # every request silently falls back to litellm's default
+        # (https://api.openai.com) and 404s. Set all three so any of
+        # terminus-2/mini-swe-agent/a plain-"openai"-provider agent works.
+        agent_env = self._harbor_trial_config_template["agent"].setdefault("env", {})
+        agent_env.setdefault("OPENAI_BASE_URL", f"{self.base_url}/v1")
+        agent_env.setdefault("OPENAI_API_BASE", f"{self.base_url}/v1")
+        agent_env.setdefault("HOSTED_VLLM_API_BASE", f"{self.base_url}/v1")
 
         # Step-wise needs per-turn token IDs and logprobs from vLLM via Harbor.
         agent_kwargs = self._harbor_trial_config_template["agent"]["kwargs"]
