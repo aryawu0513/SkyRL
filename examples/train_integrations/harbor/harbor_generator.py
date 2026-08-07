@@ -422,12 +422,23 @@ class HarborGenerator(GeneratorInterface):
                 # Parse exception type
                 exc_type = results.exception_info.exception_type if results.exception_info else None
                 is_context_length_error = exc_type == "ContextLengthExceededError"
+                # VerifierTimeoutError alongside AgentTimeoutError: both are the
+                # trial itself running out its own allotted budget (agent's
+                # 300s, or the verifier's per-task-scaled one, up to ~1370s for
+                # a large test suite -- see adapters/codeforces/adapter.py's
+                # _verifier_timeout_sec), not a transient/infra failure. Retrying
+                # re-runs a FRESH Trial (agent budget + verifier budget again),
+                # so leaving this in the generic "no verifier_result -> retry"
+                # branch below double-charges the timeout and can occupy a
+                # fully_async generation-worker slot for ~2x the single-attempt
+                # budget while nothing else in that slot progresses.
                 is_agent_timeout_error = exc_type == "AgentTimeoutError"
+                is_verifier_timeout_error = exc_type == "VerifierTimeoutError"
 
                 # Determine reward.
-                if is_agent_timeout_error:
-                    # AgentTimeoutError: not successful, no retry, loss-masked
-                    logger.debug(f"{prefix} hit AgentTimeoutError (no retry). Results: {results}")
+                if is_agent_timeout_error or is_verifier_timeout_error:
+                    # AgentTimeoutError/VerifierTimeoutError: not successful, no retry, loss-masked
+                    logger.debug(f"{prefix} hit {exc_type} (no retry). Results: {results}")
                     break
                 elif is_context_length_error:
                     # ContextLengthExceededError: always train with reward=0.
@@ -461,7 +472,12 @@ class HarborGenerator(GeneratorInterface):
                 await self.inference_engine_client.finish_session(session_id)
 
         if not successful:
-            stop_reason = "agent_timeout" if is_agent_timeout_error else "error"
+            if is_agent_timeout_error:
+                stop_reason = "agent_timeout"
+            elif is_verifier_timeout_error:
+                stop_reason = "verifier_timeout"
+            else:
+                stop_reason = "error"
             error_message = f"Trajectory {trajectory_id} failed (stop_reason={stop_reason}), will set loss mask to [0]."
             if stop_reason == "error":
                 error_message += f" Results: {results}"
