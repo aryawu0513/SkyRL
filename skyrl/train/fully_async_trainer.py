@@ -979,6 +979,13 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
         uids = []
         stalenesses = []
         staleness_violation_count = 0
+        # Per-group survivor logging: settles whether a fully-zero training step (grad_norm==0 AND
+        # every loss metric exactly 0.0, not just a degenerate-but-real batch) comes from groups that
+        # were KEPT here despite having zero reward variance (sample_full_batch failed to backfill),
+        # vs. real-variance groups whose sequences all get zeroed downstream by the geo_mask/staleness
+        # path instead. Cheap because it's the same rewards list already being read for concatenation;
+        # this is the diagnostic BOA_HANDOFF's dump_data_batch was meant to provide, without a restart.
+        kept_group_zero_variance_count = 0
         # Per-group completion times (seconds) and the intra-group spread (std and coefficient of
         # variation) of per-trajectory completion times. Helpful to understand tail latency
         group_completion_times: List[float] = []
@@ -1007,6 +1014,21 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
             group_size = len(cur_generated_output_group.generator_output["response_ids"])
             uids.extend([cur_generated_output_group.uid] * group_size)
 
+            # Per-group survivor check: does this KEPT group actually carry reward variance? A
+            # zero-variance group here (all rewards identical -> GRPO advantage 0 for every one of
+            # its sequences) slipping past sample_full_batch's filtering is a real backfill bug, and
+            # distinct from a real-variance group that later contributes nothing because every one of
+            # its sequences gets zeroed by the geo_mask/staleness path.
+            group_rewards = cur_generated_output_group.generator_output["rewards"]
+            flat_group_rewards = [r for entry in group_rewards for r in entry] if group_rewards and isinstance(group_rewards[0], list) else list(group_rewards)
+            group_is_zero_variance = len(set(flat_group_rewards)) <= 1
+            if group_is_zero_variance:
+                kept_group_zero_variance_count += 1
+            logger.debug(
+                f"[survivor-check] group uid={cur_generated_output_group.uid} size={group_size} "
+                f"rewards={flat_group_rewards} zero_variance={group_is_zero_variance} staleness={cur_staleness}"
+            )
+
             # Check staleness violation.
             if cur_staleness > self.max_staleness_steps:
                 # TODO(Charlie): should we drop, drop and resample, or just log?
@@ -1018,6 +1040,15 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
                     "See https://docs.skyrl.ai/docs/tutorials/fully_async#async-staleness-manager for more details."
                 )
                 staleness_violation_count += 1
+
+        # Summary: settles whether an all-zero training step (grad_norm==0 with every loss metric
+        # exactly 0.0) traces to KEPT groups that were secretly still zero-variance (backfill bug),
+        # vs. real-variance groups that get zeroed out entirely downstream instead.
+        n_kept = len(cur_generation_group_mini_batch)
+        logger.info(
+            f"[survivor-check] mini-batch summary: {kept_group_zero_variance_count}/{n_kept} kept "
+            f"groups are zero-variance, {len(dropped_groups)} groups dropped by sample_full_batch"
+        )
 
         generator_output = concatenate_generator_outputs(
             generator_outputs, step_wise=self.cfg.generator.step_wise_trajectories

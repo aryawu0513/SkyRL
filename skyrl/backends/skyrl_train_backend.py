@@ -778,6 +778,17 @@ class SkyRLTrainBackend(AbstractBackend):
                     data[MINIBATCH_ROLLOUT_LOGPROB_DIFF_MIN_KEY]
                 )
 
+        # Forward the loss_fn's own reported metrics (worker.py:1062-1063
+        # prefixes every key from ppo_policy_loss's returned loss_metrics --
+        # e.g. clip_ratio, and off-policy-correction's geo_sequence_mask_*/
+        # is_ratio_* when that's enabled -- with "loss_metrics/"). Previously
+        # dropped entirely: this allowlist had no entry for them at all, so
+        # clip_ratio was computed server-side but never reached any Tinker
+        # client despite the loss function unconditionally returning it.
+        for key, value in data.items():
+            if key.startswith("loss_metrics/"):
+                metrics[f"policy/{key}:mean"] = float(value)
+
         return metrics
 
     def _sleep_inference_engines(self):
