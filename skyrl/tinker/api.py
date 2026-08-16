@@ -456,10 +456,14 @@ class ForwardBackwardInput(BaseModel):
         "cispo": {"clip_low_threshold", "clip_high_threshold"},
         "ppo_critic": {"value_clip"},
         "dppo": {"delta_low", "delta_high"},
+        # No config keys of its own -- eps_clip_low/eps_clip_high come from
+        # the server's own AlgorithmConfig (--backend-config), same as
+        # everything else rollout_is_policy_loss reads (ppo_utils.py).
+        "rollout_is": set(),
     }
 
     data: list[Datum]
-    loss_fn: Literal["cross_entropy", "importance_sampling", "ppo", "cispo", "ppo_critic", "dppo"]
+    loss_fn: Literal["cross_entropy", "importance_sampling", "ppo", "cispo", "ppo_critic", "dppo", "rollout_is"]
     loss_fn_config: dict[str, float] | None = None
 
     @model_validator(mode="after")

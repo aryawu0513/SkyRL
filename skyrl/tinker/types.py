@@ -160,7 +160,7 @@ class Datum(BaseModel):
 
 class ForwardBackwardInput(BaseModel):
     data: list[Datum]
-    loss_fn: Literal["cross_entropy", "importance_sampling", "ppo", "cispo", "ppo_critic", "dppo"]
+    loss_fn: Literal["cross_entropy", "importance_sampling", "ppo", "cispo", "ppo_critic", "dppo", "rollout_is"]
     loss_fn_config: dict[str, float] | None = None
 
 
@@ -328,6 +328,12 @@ class PreparedSampleBatch(BaseModel):
 
 
 # All accepted loss functions across backends.
+# "rollout_is" added on top of upstream: reaches PolicyLossRegistry's
+# "rollout_is" entry (rollout_is_policy_loss in ppo_utils.py) unchanged --
+# _normalize_policy_loss_request only special-cases "ppo"/"dppo", so an
+# unrecognized-here name like "rollout_is" already passed straight through
+# to the worker's PolicyLossRegistry.get(loss_fn) lookup; the only gate was
+# this allowlist itself.
 SUPPORTED_LOSS_FNS = {
     "cross_entropy",
     "importance_sampling",
@@ -335,6 +341,7 @@ SUPPORTED_LOSS_FNS = {
     "cispo",
     "ppo_critic",
     "dppo",
+    "rollout_is",
 }
 
 # Loss function type mappings used by the JAX backend dispatch path.
