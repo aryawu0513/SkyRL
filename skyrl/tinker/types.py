@@ -151,6 +151,11 @@ class LossFnInputs(BaseModel):
     logprobs: TensorData
     values: TensorData = Field(default_factory=lambda: TensorData(data=[]))
     returns: TensorData = Field(default_factory=lambda: TensorData(data=[]))
+    # Per-token log probs of the SAME target_tokens under a frozen reference
+    # policy (e.g. the pre-RL base model). Empty by default -- only present
+    # when the client wants the standard GRPO/PPO KL-to-reference loss term
+    # (trainer.algorithm.use_kl_loss); see worker.py's `compute_approx_kl`.
+    base_action_log_probs: TensorData = Field(default_factory=lambda: TensorData(data=[]))
 
 
 class Datum(BaseModel):
@@ -268,7 +273,16 @@ class GeneratedSequence(BaseModel):
 
 class SampleOutput(BaseModel):
     sequences: list[GeneratedSequence]
-    prompt_logprobs: list[float] | None = None
+    # Optional[float] per position, not just Optional[list] -- the first prompt
+    # token's own logprob is always None under any causal LM (no preceding
+    # context to condition on), a real per-position value under echo=True, not
+    # a "missing data" placeholder. Bug fixed here: this was list[float] | None,
+    # rejecting that None at position 0 with a pydantic ValidationError as soon
+    # as prompt_logprobs was ever actually populated for the first time --
+    # confirmed via a live crash chasing agentic_harbor_trainer's
+    # KL-to-reference use case. Matches remote_inference_client.py's own
+    # Optional[List[Optional[float]]] type hint for the same data.
+    prompt_logprobs: list[float | None] | None = None
 
 
 # Metrics tracked in the engine
@@ -295,6 +309,7 @@ class PreparedModelPassBatch(BaseModel):
     all_advantages: list[list[float]]
     all_values: list[list[float]]
     all_returns: list[list[float]]
+    all_base_action_log_probs: list[list[float]]
 
     # Per-example scalars
     all_model_ids: list[str]

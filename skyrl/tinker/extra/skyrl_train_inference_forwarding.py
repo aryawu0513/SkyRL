@@ -118,6 +118,21 @@ class SkyRLTrainInferenceForwardingClient:
         model_input = sample_req.prompt.to_types()
         prompt_tokens = render_model_input([model_input])[0].prompt_ids
 
+        # AlgorithmConfig.use_base_model / agentic_harbor_trainer's KL-to-reference:
+        # a SamplingClient's compute_logprobs_async needs the PROMPT tokens' own
+        # logprobs (it hands the whole sequence in as "prompt", scoring it, and
+        # only cares about that -- the 1 forced completion token is discarded).
+        # vLLM's OpenAI-compatible /v1/completions only returns those via
+        # echo=True (which prepends the prompt tokens' own logprobs onto the
+        # response's token_logprobs, first entry always None -- no context to
+        # condition on). Bug fixed here: this forwarding client (the ONLY
+        # sampling path actually used when colocate_all=false, e.g. this
+        # project's run.sh) never requested or returned prompt_logprobs at all
+        # -- SampleOutput.prompt_logprobs was hardcoded None unconditionally,
+        # confirmed via a live crash chasing agentic_harbor_trainer's
+        # KL-to-reference use case.
+        want_prompt_logprobs = bool(getattr(sample_req, "prompt_logprobs", False))
+
         sp = sample_req.sampling_params
         payload = {
             "model": model_name,
@@ -133,6 +148,8 @@ class SkyRLTrainInferenceForwardingClient:
             "stream": False,
             "return_token_ids": True,
         }
+        if want_prompt_logprobs:
+            payload["echo"] = True
         # SamplingParams.stop is polymorphic (list[str] | list[int]).
         stop = getattr(sp, "stop", None)
         if stop:
@@ -160,11 +177,26 @@ class SkyRLTrainInferenceForwardingClient:
                 f"content-type={response.headers.get('content-type')!r}): {response.text[:512]}"
             ) from e
 
+        n_prompt_tokens = len(prompt_tokens)
         sequences = []
+        prompt_logprobs_out = None
         for choice in result.get("choices", []):
             tokens = choice.get("token_ids", [])
             lp = choice.get("logprobs") or {}
             logprobs = lp.get("token_logprobs") or []
+            # With echo=True, vLLM prepends the prompt tokens' own tokens/logprobs
+            # onto this SAME choice's token_ids/token_logprobs (first entry always
+            # None -- no preceding context for the very first prompt token).
+            # Split that prefix off before it can corrupt `sequences` (which every
+            # OTHER caller of this class expects to be completion-only); only the
+            # first choice's prompt-side split is kept, since every choice shares
+            # the same prompt (mirrors skyrl_train_backend.py's own "first
+            # sample's prompt logprobs" convention).
+            if want_prompt_logprobs:
+                if prompt_logprobs_out is None:
+                    prompt_logprobs_out = logprobs[:n_prompt_tokens]
+                tokens = tokens[n_prompt_tokens:]
+                logprobs = logprobs[n_prompt_tokens:]
             # vLLM occasionally returns None for logprobs under load; zero-fill so
             # RL advantage computation doesn't see a ragged shape.
             if not logprobs and tokens:
@@ -181,4 +213,4 @@ class SkyRLTrainInferenceForwardingClient:
                 )
             )
 
-        return types.SampleOutput(sequences=sequences, prompt_logprobs=None)
+        return types.SampleOutput(sequences=sequences, prompt_logprobs=prompt_logprobs_out)
