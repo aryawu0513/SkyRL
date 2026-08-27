@@ -421,7 +421,7 @@ class HarborGenerator(GeneratorInterface):
 
                 # Parse exception type
                 exc_type = results.exception_info.exception_type if results.exception_info else None
-                is_context_length_error = exc_type == "ContextLengthExceededError"
+                is_context_length_error = exc_type == "ContextWindowExceededError"
                 # VerifierTimeoutError alongside AgentTimeoutError: both are the
                 # trial itself running out its own allotted budget (agent's
                 # 300s, or the verifier's per-task-scaled one, up to ~1370s for
@@ -441,8 +441,8 @@ class HarborGenerator(GeneratorInterface):
                     logger.debug(f"{prefix} hit {exc_type} (no retry). Results: {results}")
                     break
                 elif is_context_length_error:
-                    # ContextLengthExceededError: always train with reward=0.
-                    logger.debug(f"{prefix} hit ContextLengthExceededError, setting reward=0. Results: {results}")
+                    # ContextWindowExceededError: always train with reward=0.
+                    logger.debug(f"{prefix} hit ContextWindowExceededError, setting reward=0. Results: {results}")
                     reward = 0.0
                 elif not results.verifier_result:
                     # Does not have a verifier result, so it's not successful, will retry
