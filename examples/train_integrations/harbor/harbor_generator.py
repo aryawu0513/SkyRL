@@ -33,6 +33,16 @@ logging.getLogger("LiteLLM").setLevel(logging.WARNING)
 # after N attemptes, we skip this prompt altogether.
 MAX_NUM_RETRIES_PER_TRIAL = 2
 
+# Reward shaping applied in build_step_wise_generator_output: a fixed penalty
+# on every non-terminal turn (encourages fewer turns), and a fixed bonus if
+# the final, verified solution passed (vs. 0 if it didn't). Requires
+# generator.merge_stepwise_output=true so GRPO's group-relative advantage
+# normalization sees the whole trajectory's summed return (sum of all step
+# penalties + the terminal bonus/zero), not each turn's shaped reward in
+# isolation.
+_STEP_PENALTY = -1.0
+_TERMINAL_BONUS = 5.0
+
 
 @dataclass
 class HarborTrajectoryOutput:
@@ -144,9 +154,18 @@ def build_step_wise_generator_output(
             lp = logprobs_per_turn[t]
             assert len(lp) == len(comp_ids), "logprobs and completion token ids must have the same length."
 
-            # Record actual reward in last turn, and zeros for all other turns.
+            # Reward shaping: a fixed per-step penalty on every non-terminal turn
+            # (encourages fewer turns), plus a terminal bonus/zero based on the
+            # trial's raw verifier reward (currently binary 0/1 -- see
+            # harbor/adapters/codeforces/template/run-tests.sh) rather than the
+            # verifier's raw scale. This only affects the training-facing
+            # "rewards" list; rewards_for_metrics below still logs the
+            # unshaped, raw verifier reward for interpretability.
             is_last = t == n_turns - 1
-            reward = traj.reward if is_last else 0.0
+            if is_last:
+                reward = _TERMINAL_BONUS if traj.reward > 0 else 0.0
+            else:
+                reward = _STEP_PENALTY
 
             # Loss mask.
             step_loss_mask = [1] * len(comp_ids)
@@ -265,6 +284,21 @@ class HarborGenerator(GeneratorInterface):
             "model_name"
         ] = f"hosted_vllm/{ie_cfg.served_model_name}"
         self._harbor_trial_config_template["agent"].setdefault("kwargs", {})["api_base"] = f"{self.base_url}/v1"
+        # terminus-2 reads agent.kwargs.api_base directly, but other installed
+        # agents (e.g. mini-swe-agent's LitellmModel) rely on litellm's own
+        # env-var fallback in its completion() call instead. That fallback is
+        # PER-PROVIDER: since our model_name is "hosted_vllm/{name}", litellm
+        # resolves the base url via get_secret_str("HOSTED_VLLM_API_BASE")
+        # (litellm/llms/hosted_vllm/chat/transformation.py) -- the generic
+        # OPENAI_BASE_URL/OPENAI_API_BASE only apply to litellm's "openai"
+        # provider and are ignored here. Without HOSTED_VLLM_API_BASE set,
+        # every request silently falls back to litellm's default
+        # (https://api.openai.com) and 404s. Set all three so any of
+        # terminus-2/mini-swe-agent/a plain-"openai"-provider agent works.
+        agent_env = self._harbor_trial_config_template["agent"].setdefault("env", {})
+        agent_env.setdefault("OPENAI_BASE_URL", f"{self.base_url}/v1")
+        agent_env.setdefault("OPENAI_API_BASE", f"{self.base_url}/v1")
+        agent_env.setdefault("HOSTED_VLLM_API_BASE", f"{self.base_url}/v1")
 
         # Step-wise needs per-turn token IDs and logprobs from vLLM via Harbor.
         agent_kwargs = self._harbor_trial_config_template["agent"]["kwargs"]
@@ -387,17 +421,28 @@ class HarborGenerator(GeneratorInterface):
 
                 # Parse exception type
                 exc_type = results.exception_info.exception_type if results.exception_info else None
-                is_context_length_error = exc_type == "ContextLengthExceededError"
+                is_context_length_error = exc_type == "ContextWindowExceededError"
+                # VerifierTimeoutError alongside AgentTimeoutError: both are the
+                # trial itself running out its own allotted budget (agent's
+                # 300s, or the verifier's per-task-scaled one, up to ~1370s for
+                # a large test suite -- see adapters/codeforces/adapter.py's
+                # _verifier_timeout_sec), not a transient/infra failure. Retrying
+                # re-runs a FRESH Trial (agent budget + verifier budget again),
+                # so leaving this in the generic "no verifier_result -> retry"
+                # branch below double-charges the timeout and can occupy a
+                # fully_async generation-worker slot for ~2x the single-attempt
+                # budget while nothing else in that slot progresses.
                 is_agent_timeout_error = exc_type == "AgentTimeoutError"
+                is_verifier_timeout_error = exc_type == "VerifierTimeoutError"
 
                 # Determine reward.
-                if is_agent_timeout_error:
-                    # AgentTimeoutError: not successful, no retry, loss-masked
-                    logger.debug(f"{prefix} hit AgentTimeoutError (no retry). Results: {results}")
+                if is_agent_timeout_error or is_verifier_timeout_error:
+                    # AgentTimeoutError/VerifierTimeoutError: not successful, no retry, loss-masked
+                    logger.debug(f"{prefix} hit {exc_type} (no retry). Results: {results}")
                     break
                 elif is_context_length_error:
-                    # ContextLengthExceededError: always train with reward=0.
-                    logger.debug(f"{prefix} hit ContextLengthExceededError, setting reward=0. Results: {results}")
+                    # ContextWindowExceededError: always train with reward=0.
+                    logger.debug(f"{prefix} hit ContextWindowExceededError, setting reward=0. Results: {results}")
                     reward = 0.0
                 elif not results.verifier_result:
                     # Does not have a verifier result, so it's not successful, will retry
@@ -427,7 +472,12 @@ class HarborGenerator(GeneratorInterface):
                 await self.inference_engine_client.finish_session(session_id)
 
         if not successful:
-            stop_reason = "agent_timeout" if is_agent_timeout_error else "error"
+            if is_agent_timeout_error:
+                stop_reason = "agent_timeout"
+            elif is_verifier_timeout_error:
+                stop_reason = "verifier_timeout"
+            else:
+                stop_reason = "error"
             error_message = f"Trajectory {trajectory_id} failed (stop_reason={stop_reason}), will set loss mask to [0]."
             if stop_reason == "error":
                 error_message += f" Results: {results}"

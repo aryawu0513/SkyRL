@@ -484,7 +484,7 @@ class ThunderAgentHarborGenerator(HarborGenerator):
                     results = await trial.run()
 
                 exc_type = results.exception_info.exception_type if results.exception_info else None
-                is_context_length_error = exc_type == "ContextLengthExceededError"
+                is_context_length_error = exc_type == "ContextWindowExceededError"
                 is_agent_timeout_error = exc_type == "AgentTimeoutError"
 
                 if is_agent_timeout_error:
@@ -494,7 +494,7 @@ class ThunderAgentHarborGenerator(HarborGenerator):
                 elif is_context_length_error:
                     self._record_non_hard_outcome(task_key)
                     logger.debug(
-                        f"{prefix} hit ContextLengthExceededError, will train with reward=0. " f"Results: {results}"
+                        f"{prefix} hit ContextWindowExceededError, will train with reward=0. " f"Results: {results}"
                     )
                     reward = 0
                 elif self._is_hard_verifier_failure(exc_type):

@@ -151,6 +151,11 @@ class LossFnInputs(BaseModel):
     logprobs: TensorData
     values: TensorData = Field(default_factory=lambda: TensorData(data=[]))
     returns: TensorData = Field(default_factory=lambda: TensorData(data=[]))
+    # Per-token log probs of the SAME target_tokens under a frozen reference
+    # policy (e.g. the pre-RL base model). Empty by default -- only present
+    # when the client wants the standard GRPO/PPO KL-to-reference loss term
+    # (trainer.algorithm.use_kl_loss); see worker.py's `compute_approx_kl`.
+    base_action_log_probs: TensorData = Field(default_factory=lambda: TensorData(data=[]))
 
 
 class Datum(BaseModel):
@@ -160,7 +165,7 @@ class Datum(BaseModel):
 
 class ForwardBackwardInput(BaseModel):
     data: list[Datum]
-    loss_fn: Literal["cross_entropy", "importance_sampling", "ppo", "cispo", "ppo_critic", "dppo"]
+    loss_fn: Literal["cross_entropy", "importance_sampling", "ppo", "cispo", "ppo_critic", "dppo", "rollout_is"]
     loss_fn_config: dict[str, float] | None = None
 
 
@@ -271,7 +276,13 @@ class GeneratedSequence(BaseModel):
 class SampleOutput(BaseModel):
     sequences: list[GeneratedSequence]
     # One entry per prompt token. Entries are None where the logprob is
-    # undefined (the first prompt token has no preceding context).
+    # undefined (the first prompt token has no preceding context to condition
+    # on -- a real per-position value, not a "missing data" placeholder).
+    # Optional[float] per position, not just Optional[list]: an earlier
+    # version of this field was list[float] | None, which rejected that None
+    # at position 0 with a pydantic ValidationError as soon as prompt_logprobs
+    # was ever actually populated -- confirmed via a live crash chasing
+    # agentic_harbor_trainer's KL-to-reference use case.
     prompt_logprobs: list[float | None] | None = None
     # One entry per prompt token, each a list of (token_id, logprob) pairs
     # (None where logprobs are undefined). Only set when the request asked
@@ -303,6 +314,7 @@ class PreparedModelPassBatch(BaseModel):
     all_advantages: list[list[float]]
     all_values: list[list[float]]
     all_returns: list[list[float]]
+    all_base_action_log_probs: list[list[float]]
 
     # Per-example scalars
     all_model_ids: list[str]
@@ -337,6 +349,12 @@ class PreparedSampleBatch(BaseModel):
 
 
 # All accepted loss functions across backends.
+# "rollout_is" added on top of upstream: reaches PolicyLossRegistry's
+# "rollout_is" entry (rollout_is_policy_loss in ppo_utils.py) unchanged --
+# _normalize_policy_loss_request only special-cases "ppo"/"dppo", so an
+# unrecognized-here name like "rollout_is" already passed straight through
+# to the worker's PolicyLossRegistry.get(loss_fn) lookup; the only gate was
+# this allowlist itself.
 SUPPORTED_LOSS_FNS = {
     "cross_entropy",
     "importance_sampling",
@@ -344,6 +362,7 @@ SUPPORTED_LOSS_FNS = {
     "cispo",
     "ppo_critic",
     "dppo",
+    "rollout_is",
 }
 
 # Loss function type mappings used by the JAX backend dispatch path.

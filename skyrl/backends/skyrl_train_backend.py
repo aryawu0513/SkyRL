@@ -83,6 +83,11 @@ def _build_skyrl_train_config(
     # that resolves other config derived from the policy model path.
     user_overrides["trainer.policy.model.path"] = base_model
     user_overrides["trainer.critic.model.path"] = base_model
+    # RefConfig.model.path has no working default (see its own TODO in config.py --
+    # docstring claims it defaults to the policy path, but nothing actually wires
+    # that up), so set it explicitly here, mirroring critic above. Only used when
+    # a "ref" role model is actually created (trainer.algorithm.use_kl_loss).
+    user_overrides["trainer.ref.model.path"] = base_model
     # Strategy must be set on the override dict (not after from_cli_overrides) so
     # TrainerConfig.__post_init__ sees the right value during validation —
     # e.g. logprobs_chunk_size=None is only valid when strategy=megatron.
@@ -99,8 +104,16 @@ def _build_skyrl_train_config(
     cfg.trainer.critic.optimizer_config.scheduler = "constant_with_warmup"
     cfg.trainer.critic.optimizer_config.num_warmup_steps = 0
 
-    # TODO(tyler): Support KL Loss
-    cfg.trainer.algorithm.use_kl_loss = False
+    # KL Loss is now supported end-to-end (base_action_log_probs threaded through
+    # api.py/engine.py/this file, per agentic_harbor_trainer's use case) -- no
+    # longer force-disabled here. `use_cli_overrides` above already lets
+    # `--backend-config '{"trainer.algorithm.use_kl_loss": true, ...}'` set it;
+    # this used to unconditionally stomp that. Callers that don't pass
+    # base_action_log_probs on any datum are unaffected either way (see
+    # `has_base_action_log_probs` in `_to_training_batch`): with the field
+    # absent, `kl_loss` in worker.py would compute a KL against an all-zero
+    # base_action_log_probs tensor, which is why the KL loss is still gated on
+    # `use_kl_loss` explicitly rather than defaulting on.
 
     # Apply LoRA configuration
     if lora_config is not None and lora_config.rank > 0:
@@ -128,6 +141,14 @@ class SkyRLTrainBackend(AbstractBackend):
         self._cfg = None
         self._dispatch: WorkerDispatch | None = None
         self._colocate_pg: ResolvedPlacementGroup | None = None
+        # Placement group shared by the policy and ref actor groups when
+        # trainer.placement.colocate_policy_ref is on and a ref model is
+        # actually requested (trainer.algorithm.use_kl_loss/use_kl_in_reward).
+        # Built in _build_policy (before policy claims its GPU(s)) so _build_ref
+        # can later land on the SAME physical GPU(s) -- see _build_policy's
+        # docstring-adjacent comment for why this can't be done the other way
+        # around. None whenever ref colocation isn't in play.
+        self._policy_ref_pg: ResolvedPlacementGroup | None = None
         self._tokenizer: AutoTokenizer = get_tokenizer(self.base_model)
         self._inference_engine_client = None
         self._inference_engines_initialized = False
@@ -190,6 +211,7 @@ class SkyRLTrainBackend(AbstractBackend):
             "all_advantages",
             "all_values",
             "all_returns",
+            "all_base_action_log_probs",
             "all_model_ids",
             "all_loss_fns",
             "all_loss_fn_configs",
@@ -241,13 +263,41 @@ class SkyRLTrainBackend(AbstractBackend):
                 num_policy_gpus == num_rollout_gpus
             ), "num_policy_gpus and num_rollout_gpus must be the same when colocating all models"
 
+        # Reserve a placement group shared with the (not-yet-built) ref model when
+        # trainer.algorithm.use_kl_loss/use_kl_in_reward wants one and
+        # colocate_policy_ref is on -- mirrors native SkyRL's trainer.py
+        # build_models(), which builds policy+ref together against one shared pg.
+        # Must happen HERE, before policy's own GPU request below: Ray has no way
+        # to retroactively colocate a new actor onto a GPU some other actor already
+        # claimed non-fractionally, so a later _build_ref() call (after policy
+        # already grabbed a full GPU) could not land on the same device.
+        use_ref_model = cfg.trainer.algorithm.use_kl_loss or cfg.trainer.algorithm.use_kl_in_reward
+        if not colocate_all and cfg.trainer.placement.colocate_policy_ref and use_ref_model:
+            assert (
+                cfg.trainer.placement.policy_num_nodes == cfg.trainer.placement.ref_num_nodes
+                and cfg.trainer.placement.policy_num_gpus_per_node == cfg.trainer.placement.ref_num_gpus_per_node
+            ), "policy/ref num_nodes and num_gpus_per_node must match to colocate them"
+            bundles = [
+                {
+                    "GPU": cfg.trainer.placement.policy_num_gpus_per_node,
+                    "CPU": cfg.trainer.placement.policy_num_gpus_per_node,
+                }
+                for _ in range(cfg.trainer.placement.policy_num_nodes)
+            ]
+            raw_pg = placement_group(bundles, strategy="PACK")
+            get_ray_pg_ready_with_timeout(raw_pg, timeout=SKYRL_RAY_PG_TIMEOUT_IN_S)
+            self._policy_ref_pg = ResolvedPlacementGroup(raw_pg)
+
+        policy_pg = pg if colocate_all else self._policy_ref_pg
+        policy_num_gpus_per_actor = 0.2 if colocate_all else (0.75 if policy_pg else 1)
+
         policy_model = PPORayActorGroup(
             cfg.trainer,
             cfg.trainer.placement.policy_num_nodes,
             cfg.trainer.placement.policy_num_gpus_per_node,
             PolicyWorker,
-            pg=pg,
-            num_gpus_per_actor=0.2 if colocate_all else 1,
+            pg=policy_pg,
+            num_gpus_per_actor=policy_num_gpus_per_actor,
             colocate_all=colocate_all,
             sequence_parallel_size=cfg.trainer.policy.sequence_parallel_size,
             record_memory=cfg.trainer.policy.record_memory,
@@ -319,6 +369,53 @@ class SkyRLTrainBackend(AbstractBackend):
             critic_model.offload_to_cpu()
             self._dispatch.mark_as_offloaded("critic")
         logger.info("init critic model done")
+
+    def _build_ref(self, RefWorker) -> None:
+        """Build a genuinely separate, statically-loaded (once) reference model.
+
+        Matches native SkyRL's own ref_model exactly (see trainer.py's
+        build_models): a real second PPORayActorGroup, no LoRA adapter of any
+        kind, GPU-shared with the policy via _policy_ref_pg (reserved back in
+        _build_policy) when trainer.placement.colocate_policy_ref is on --
+        never touches vLLM/inference serving. Reference logprobs come from a
+        direct forward pass (see RefWorkerBase.forward in worker.py), not from
+        any sampling client.
+        """
+        cfg = self._cfg
+        colocate_all = cfg.trainer.placement.colocate_all
+        if colocate_all:
+            pg = self._colocate_pg
+            num_gpus_per_actor = 0.2
+        else:
+            pg = self._policy_ref_pg
+            num_gpus_per_actor = 0.25 if pg else 1
+        ref_model = PPORayActorGroup(
+            cfg.trainer,
+            cfg.trainer.placement.ref_num_nodes,
+            cfg.trainer.placement.ref_num_gpus_per_node,
+            RefWorker,
+            pg=pg,
+            num_gpus_per_actor=num_gpus_per_actor,
+            colocate_all=colocate_all,
+            sequence_parallel_size=cfg.trainer.ref.sequence_parallel_size,
+        )
+        self._dispatch.register_actor_group("ref", ref_model)
+        # No num_training_steps: FSDPRefWorkerBase.init_model(model_path) takes no
+        # such kwarg at all (ref never trains, so there's no scheduler to size --
+        # unlike policy/critic's init_model, which does accept it). Matches native
+        # SkyRL's own trainer.py build_models(), which calls
+        # ref_model.async_init_model(cfg.trainer.ref.model.path) with no second arg.
+        self._dispatch.init_model("ref", cfg.trainer.ref.model.path)
+        # No _set_pad_token_id call here (unlike policy/critic): RefWorkerBase
+        # doesn't implement it at all -- confirmed via a live crash
+        # (AttributeError: 'ActorHandle' object has no attribute
+        # '_set_pad_token_id') -- and native SkyRL's own trainer.py
+        # build_models() never calls it on ref_model either; ref never trains
+        # or generates, so there's nothing that needs the pad token id set.
+        if colocate_all:
+            ref_model.offload_to_cpu()
+            self._dispatch.mark_as_offloaded("ref")
+        logger.info(f"init ref model done (colocated_with_policy={pg is not None})")
 
     def init_weight_sync_state(self):
         """
@@ -513,6 +610,24 @@ class SkyRLTrainBackend(AbstractBackend):
             else:
                 raise ValueError(f"Unknown strategy type: {self._cfg.trainer.strategy}")
             self._build_critic(CriticWorker, lora_config)
+        elif model_role == "ref":
+            if model_role in self._model_ids_to_role.values():
+                raise ValueError(f"SkyRLTrainBackend already has a '{model_role}' model")
+            if "policy" not in self._model_ids_to_role.values():
+                raise ValueError("Create a policy model before creating a ref model")
+            if self._cfg.trainer.strategy == "fsdp":
+                from skyrl.backends.skyrl_train.workers.fsdp.fsdp_worker import (
+                    RefWorker,
+                )
+            elif self._cfg.trainer.strategy == "megatron":
+                raise NotImplementedError("Ref model support is not implemented for the Megatron backend yet")
+            else:
+                raise ValueError(f"Unknown strategy type: {self._cfg.trainer.strategy}")
+            # Ref is never LoRA -- it IS the frozen base model, no adapter of any
+            # kind (this is the whole point vs. the sampling-client approach's
+            # base-model-served-by-the-same-vLLM-engine workaround). lora_config
+            # is accepted (CreateModelInput requires one) but intentionally unused.
+            self._build_ref(RefWorker)
         else:
             raise ValueError(f"Unknown model_role: {model_role}")
 
@@ -614,14 +729,16 @@ class SkyRLTrainBackend(AbstractBackend):
         sequences, attention_masks, loss_masks, response_masks = [], [], [], []
         action_log_probs_list, advantages_list = [], []
         values_list, returns_list = [], []
+        base_action_log_probs_list = []
 
-        for seq, weights, logprobs, advs, values, returns in zip(
+        for seq, weights, logprobs, advs, values, returns, base_logprobs in zip(
             full_sequences,
             prepared_batch.all_token_weights,
             prepared_batch.all_sampling_logprobs,
             prepared_batch.all_advantages,
             prepared_batch.all_values,
             prepared_batch.all_returns,
+            prepared_batch.all_base_action_log_probs,
         ):
             pad_len = max_seq_len - len(seq)
             sequences.append([self._tokenizer.pad_token_id] * pad_len + list(seq))
@@ -633,6 +750,8 @@ class SkyRLTrainBackend(AbstractBackend):
             advantages_list.append([0.0] * action_pad + [float(a) for a in advs])
             values_list.append([0.0] * action_pad + [float(v) for v in values])
             returns_list.append([0.0] * action_pad + [float(r) for r in returns])
+            base_pad = max_response_len - len(base_logprobs)
+            base_action_log_probs_list.append([0.0] * base_pad + [float(lp) for lp in base_logprobs])
 
         sequences_tensor = torch.tensor(sequences, dtype=torch.long)
         attention_mask_tensor = torch.tensor(attention_masks, dtype=torch.long)
@@ -651,6 +770,7 @@ class SkyRLTrainBackend(AbstractBackend):
         has_advantages = any(len(a) > 0 for a in prepared_batch.all_advantages)
         has_values = any(len(v) > 0 for v in prepared_batch.all_values)
         has_returns = any(len(r) > 0 for r in prepared_batch.all_returns)
+        has_base_action_log_probs = any(len(lp) > 0 for lp in prepared_batch.all_base_action_log_probs)
         if has_logprobs:
             action_log_probs_tensor = torch.tensor(action_log_probs_list, dtype=torch.float32)
             batch_dict["action_log_probs"] = action_log_probs_tensor
@@ -664,6 +784,13 @@ class SkyRLTrainBackend(AbstractBackend):
             batch_dict["rollout_logprobs"] = action_log_probs_tensor
         if has_advantages:
             batch_dict["advantages"] = torch.tensor(advantages_list, dtype=torch.float32)
+        if has_base_action_log_probs:
+            # Per-token logprobs of the same target_tokens under a frozen reference
+            # policy -- feeds worker.py's compute_approx_kl when
+            # trainer.algorithm.use_kl_loss is on. Rows the client didn't supply
+            # this for come through as all-zero (see base_pad above); harmless
+            # since compute_approx_kl is masked by loss_mask anyway.
+            batch_dict["base_action_log_probs"] = torch.tensor(base_action_log_probs_list, dtype=torch.float32)
         if role == "critic":
             if has_values != has_returns:
                 raise ValueError("Critic batches must provide both values and returns, or neither")
@@ -740,6 +867,12 @@ class SkyRLTrainBackend(AbstractBackend):
             metrics["pg_loss:sum"] = float(data["policy_loss"])
         if "policy_entropy" in data:
             metrics["entropy_loss:sum"] = float(data["policy_entropy"])
+        if "policy_kl" in data:
+            # Only present when trainer.algorithm.use_kl_loss is on (worker.py
+            # only sets this key in that case) -- the actual KL-to-reference
+            # term this project's agentic_harbor_trainer relies on, previously
+            # computed but silently dropped here (not on this allowlist).
+            metrics["policy_kl:mean"] = float(data["policy_kl"])
         if "critic_loss" in data:
             metrics["critic_loss:sum"] = float(data["critic_loss"])
         if "values_mean" in data:
@@ -777,6 +910,17 @@ class SkyRLTrainBackend(AbstractBackend):
                 metrics["policy/rollout_train_logprobs_abs_diff_min:min"] = float(
                     data[MINIBATCH_ROLLOUT_LOGPROB_DIFF_MIN_KEY]
                 )
+
+        # Forward the loss_fn's own reported metrics (worker.py:1062-1063
+        # prefixes every key from ppo_policy_loss's returned loss_metrics --
+        # e.g. clip_ratio, and off-policy-correction's geo_sequence_mask_*/
+        # is_ratio_* when that's enabled -- with "loss_metrics/"). Previously
+        # dropped entirely: this allowlist had no entry for them at all, so
+        # clip_ratio was computed server-side but never reached any Tinker
+        # client despite the loss function unconditionally returning it.
+        for key, value in data.items():
+            if key.startswith("loss_metrics/"):
+                metrics[f"policy/{key}:mean"] = float(value)
 
         return metrics
 
@@ -945,7 +1089,40 @@ class SkyRLTrainBackend(AbstractBackend):
         )
         batch, pad_size = self._pad_batch(batch, micro_batch_size=micro_bs)
         model_id = prepared_batch.all_model_ids[0] if prepared_batch.all_model_ids else None
-        data = self._dispatch.forward(role, batch, model_id=model_id)
+        # Bug fixed here: loss_fn/loss_fn_config were never read off prepared_batch at all, so
+        # EVERY standalone (no-backward) /forward request silently took worker.py's loss_fn=None
+        # inference-only branch regardless of what the caller actually asked for -- confirmed via
+        # a live crash chasing agentic_harbor_trainer's use_base_model flag (loss_fn="cross_entropy",
+        # loss_fn_config={"use_base_model": 1.0}) landing here and never reaching
+        # _forward_micro_with_loss at all. Mirrors _forward_backward_single_model_batch's own
+        # extraction (minus its training-specific loss normalization, which doesn't apply to a
+        # no-backward call) -- "logprobs" is present in the loss_fn_outputs dict either way, so
+        # existing callers that rely on the inference-only branch's output shape are unaffected.
+        loss_fn = prepared_batch.all_loss_fns[0] if prepared_batch.all_loss_fns else None
+        if loss_fn is not None and len(set(prepared_batch.all_loss_fns)) > 1:
+            logger.warning(
+                "SkyRL backend received mixed loss functions %s in one forward-only batch; using '%s' for all",
+                set(prepared_batch.all_loss_fns),
+                loss_fn,
+            )
+        loss_fn_config = next((c for c in prepared_batch.all_loss_fn_configs if c is not None), None)
+        if role == "ref":
+            # RefWorkerBase.forward(data) (worker.py) takes no loss_fn at all -- it
+            # always runs the loss-free, logprobs-only inference path (matching
+            # native SkyRL's own trainer.py, which calls dispatch.forward("ref", ...)
+            # the same way with no loss_fn). The wire protocol still requires the
+            # client to send *some* loss_fn on every Datum (ForwardBackwardInput.loss_fn
+            # is a required field) -- silently drop it here instead of forwarding it
+            # into a forward() signature that doesn't accept it.
+            loss_fn, loss_fn_config = None, None
+            # Also drop model_id: ref is never LoRA (no AdapterStore at all,
+            # unlike policy/critic) -- WorkerDispatch.ensure_active_adapter
+            # unconditionally calls swap_to_adapter whenever model_id is not
+            # None, which crashed here with AttributeError: 'ActorHandle'
+            # object has no attribute 'swap_to_adapter' (confirmed via a live
+            # crash) since RefWorkerBase implements no such method.
+            model_id = None
+        data = self._dispatch.forward(role, batch, loss_fn=loss_fn, loss_fn_config=loss_fn_config, model_id=model_id)
 
         # Workers emit per-sample loss_fn_outputs directly. Trim padding entries.
         per_sample_outputs = data.loss_fn_outputs
@@ -1016,7 +1193,18 @@ class SkyRLTrainBackend(AbstractBackend):
         # mixes adapters in one batched sample call (the engine batches across
         # model_ids in find_batchable_sample); we route each request via the
         # `model` field in _sample_with_remote_client below.
-        unique_models = set(prepared_batch.all_model_ids)
+        #
+        # "" (empty string) is not an unregistered model_id to reject -- it's
+        # api.py's own sentinel for "plain base_model sampling, no LoRA at all"
+        # (asample: `if base_model: model_id = checkpoint_id = ""`), i.e. exactly
+        # what a client's `create_sampling_client(base_model=...)` sends. Bug
+        # fixed here: this validation previously rejected it as "unknown", so a
+        # pure base-model sampling request always failed -- confirmed via a live
+        # crash chasing agentic_harbor_trainer's KL-to-reference use case.
+        # _sample_with_remote_client's own per_request_models resolution already
+        # falls back to the plain (adapter-free) model name whenever a model_id
+        # isn't registered, so "" reaching that point is already handled correctly.
+        unique_models = {mid for mid in set(prepared_batch.all_model_ids) if mid}
         unknown = [mid for mid in unique_models if mid not in self._model_ids_to_role]
         if unknown:
             error = types.ErrorResponse(
@@ -1053,7 +1241,13 @@ class SkyRLTrainBackend(AbstractBackend):
         # Prompt logprobs are a property of the prompt, and all `num_samples`
         # samples of a request share one prompt, so only ask for them on the
         # first sample of each request -- that's also the one
-        # _aggregate_sample_results reads them back from.
+        # _aggregate_sample_results reads them back from. Bug fixed here: this
+        # flag used to be computed and carried all the way to this point but
+        # never actually read here -- json_body never told the inference engine
+        # to compute/return prompt_logprobs, so it always came back None
+        # regardless of what the caller (e.g. a SamplingClient's
+        # compute_logprobs_async) asked for. Confirmed via a live crash chasing
+        # agentic_harbor_trainer's KL-to-reference use case.
         num_samples_total = len(prepared_batch.all_model_inputs)
         prompt_logprobs_at: dict[int, int] = {}
         for _, _, start_idx, _, prompt_logprobs_requested, topk in prepared_batch.request_batch_slices:
@@ -1072,7 +1266,6 @@ class SkyRLTrainBackend(AbstractBackend):
                     "num_samples": 1,
                     "sampling_params": sampling_params.model_dump(),
                 }
-
                 if i in prompt_logprobs_at:
                     json_body["include_prompt_logprobs"] = True
                     if prompt_logprobs_at[i] > 0:
@@ -1160,7 +1353,14 @@ class SkyRLTrainBackend(AbstractBackend):
                 # All samples of a request share one prompt, and only the first
                 # sample asked the engine for prompt logprobs (see
                 # _sample_with_remote_client), so read them back from there.
-                # Both fields are flat, one entry per prompt token.
+                # Both fields are flat, one entry per prompt token. Bug fixed
+                # here: the old `all_prompt_logprobs[0]` additionally indexed
+                # INTO that flat list, always grabbing token 0's logprob
+                # (always None under any causal LM -- no preceding context to
+                # condition on), so prompt_logprobs came back None
+                # unconditionally regardless of whether the rest of the
+                # pipeline worked. Confirmed via a live crash chasing
+                # agentic_harbor_trainer's KL-to-reference use case.
                 first_output = sample_outputs[start_idx]
                 prompt_logprobs = None
                 topk = None

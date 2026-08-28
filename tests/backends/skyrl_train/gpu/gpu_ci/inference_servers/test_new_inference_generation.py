@@ -433,7 +433,7 @@ async def test_client_context_length_error_returns_400_via_litellm(vllm_server: 
     from litellm.exceptions import BadRequestError as LiteLLMBadRequestError
 
     # LiteLLM wraps prompt+max_tokens error as BadRequestError (not InternalServerError).
-    # This is critical for Harbor's ContextLengthExceededError detection.
+    # This is critical for Harbor's ContextWindowExceededError detection.
     base_url = _get_base_url(vllm_server)
     messages_medium = [{"role": "user", "content": "hello " * 500}]
 
